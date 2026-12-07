@@ -260,7 +260,7 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config, v
 		if verifySignature {
 			signatureURL := originURL + ".sig"
 
-			signature, err := get(signatureURL, "")
+			signature, err := get(signatureURL, auth)
 			if err != nil {
 				return "", fmt.Errorf("HTTP GET %s failed: %v", signatureURL, err)
 			}
