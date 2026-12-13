@@ -483,6 +483,9 @@ func downloadBazel(bazelVersionString string, bazeliskHome string, repos *Reposi
 
 	bazelForkOrURL := dirForURL(config.Get(BaseURLEnv))
 	if len(bazelForkOrURL) == 0 {
+		bazelForkOrURL = dirForURL(config.Get(FormatURLEnv))
+	}
+	if len(bazelForkOrURL) == 0 {
 		bazelForkOrURL = bazelFork
 	}
 
