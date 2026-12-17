@@ -7,7 +7,7 @@ import (
 	b64 "encoding/base64"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp"
 	"io"
 	"log"
 	"math/rand"
@@ -281,7 +281,7 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config, v
 
 			tmpfile.Seek(0, io.SeekStart)
 
-			entity, err := openpgp.CheckDetachedSignature(keys, tmpfile, signature.Body)
+			entity, err := openpgp.CheckDetachedSignature(keys, tmpfile, signature.Body, nil)
 			if err != nil {
 				return "", fmt.Errorf("failed to verify the downloaded file using signature from %s", signatureURL)
 			}
