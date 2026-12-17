@@ -912,17 +912,110 @@ func TestRunBazeliskWithStderrRedirection(t *testing.T) {
 }
 
 func TestMakeDefaultConfigFromDir(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, ".bazeliskrc"), []byte("BAZELISK_TEST_KEY=from-dir\n"), 0600); err != nil {
-		t.Fatalf("Failed to write .bazeliskrc: %v", err)
+	setIsolatedHome := func(t *testing.T) {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("BAZELISK_TEST_KEY", "")
 	}
-	t.Setenv("HOME", t.TempDir())
-	t.Chdir(t.TempDir())
 
-	got := MakeDefaultConfigFromDir(dir).Get("BAZELISK_TEST_KEY")
-	if got != "from-dir" {
-		t.Fatalf("MakeDefaultConfigFromDir returned config with BAZELISK_TEST_KEY=%q, want %q", got, "from-dir")
-	}
+	t.Run("reads workspace bazeliskrc from dir instead of cwd", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, ".bazeliskrc"), []byte("BAZELISK_TEST_KEY=from-dir\n"), 0600); err != nil {
+			t.Fatalf("Failed to write .bazeliskrc: %v", err)
+		}
+		workingDirectory := t.TempDir()
+		if err := os.WriteFile(filepath.Join(workingDirectory, ".bazeliskrc"), []byte("BAZELISK_TEST_KEY=from-cwd\n"), 0600); err != nil {
+			t.Fatalf("Failed to write cwd .bazeliskrc: %v", err)
+		}
+		t.Chdir(workingDirectory)
+
+		cfg, err := MakeDefaultConfigFromDir(dir)
+		if err != nil {
+			t.Fatalf("MakeDefaultConfigFromDir failed unexpectedly: %v", err)
+		}
+		if got := cfg.Get("BAZELISK_TEST_KEY"); got != "from-dir" {
+			t.Fatalf("MakeDefaultConfigFromDir returned config with BAZELISK_TEST_KEY=%q, want %q", got, "from-dir")
+		}
+	})
+
+	t.Run("empty dir returns error", func(t *testing.T) {
+		setIsolatedHome(t)
+		if _, err := MakeDefaultConfigFromDir(""); err == nil {
+			t.Fatal("MakeDefaultConfigFromDir(\"\") succeeded, want error")
+		}
+	})
+
+	t.Run("unreadable user bazeliskrc returns error", func(t *testing.T) {
+		setIsolatedHome(t)
+		if err := os.Mkdir(filepath.Join(os.Getenv("HOME"), ".bazeliskrc"), 0700); err != nil {
+			t.Fatalf("Failed to create user .bazeliskrc directory: %v", err)
+		}
+		if _, err := MakeDefaultConfigFromDir(t.TempDir()); err == nil {
+			t.Fatal("MakeDefaultConfigFromDir succeeded with unreadable user .bazeliskrc, want error")
+		}
+	})
+
+	t.Run("unreadable workspace bazeliskrc returns error", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("Skipping permission test on Windows or as root")
+		}
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		rcPath := filepath.Join(dir, ".bazeliskrc")
+		if err := os.WriteFile(rcPath, []byte("BAZELISK_TEST_KEY=from-dir\n"), 0000); err != nil {
+			t.Fatalf("Failed to write unreadable .bazeliskrc: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(rcPath, 0600) })
+		if _, err := MakeDefaultConfigFromDir(dir); err == nil {
+			t.Fatal("MakeDefaultConfigFromDir succeeded with unreadable workspace .bazeliskrc, want error")
+		}
+	})
+
+	t.Run("relative paths", func(t *testing.T) {
+		setIsolatedHome(t)
+		root := t.TempDir()
+		parent := filepath.Join(root, "parent")
+		if err := os.MkdirAll(filepath.Join(parent, "sub"), 0700); err != nil {
+			t.Fatalf("Failed to create sub: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".bazeliskrc"), []byte("BAZELISK_TEST_KEY=from-ancestor\n"), 0600); err != nil {
+			t.Fatalf("Failed to write ancestor .bazeliskrc: %v", err)
+		}
+		t.Chdir(parent)
+
+		cfg, err := MakeDefaultConfigFromDir("sub")
+		if err != nil {
+			t.Fatalf("MakeDefaultConfigFromDir(\"sub\") failed unexpectedly: %v", err)
+		}
+		if got := cfg.Get("BAZELISK_TEST_KEY"); got != "from-ancestor" {
+			t.Fatalf("MakeDefaultConfigFromDir(\"sub\") returned BAZELISK_TEST_KEY=%q, want %q", got, "from-ancestor")
+		}
+
+		siblingRoot := t.TempDir()
+		cwd := filepath.Join(siblingRoot, "cwd")
+		other := filepath.Join(siblingRoot, "other")
+		if err := os.MkdirAll(cwd, 0700); err != nil {
+			t.Fatalf("Failed to create cwd: %v", err)
+		}
+		if err := os.MkdirAll(other, 0700); err != nil {
+			t.Fatalf("Failed to create other: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cwd, ".bazeliskrc"), []byte("BAZELISK_TEST_KEY=from-cwd\n"), 0600); err != nil {
+			t.Fatalf("Failed to write cwd .bazeliskrc: %v", err)
+		}
+		t.Chdir(cwd)
+
+		cfg, err = MakeDefaultConfigFromDir(filepath.Join("..", "other"))
+		if err != nil {
+			t.Fatalf("MakeDefaultConfigFromDir(\"../other\") failed unexpectedly: %v", err)
+		}
+		if got := cfg.Get("BAZELISK_TEST_KEY"); got != "" {
+			t.Fatalf("MakeDefaultConfigFromDir(\"../other\") returned BAZELISK_TEST_KEY=%q, want empty string", got)
+		}
+	})
 }
 
 func TestGetBazelInstallationFromDir(t *testing.T) {
@@ -965,37 +1058,208 @@ func TestGetBazelInstallationFromDir(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("empty dir returns error", func(t *testing.T) {
+		values := map[string]string{
+			"BAZELISK_HOME":     t.TempDir(),
+			"USE_BAZEL_VERSION": writeFakeBazel(t, "env"),
+		}
+		if _, err := GetBazelInstallationFromDir(CreateRepositories(nil, nil, nil, nil, false), config.Static(values), ""); err == nil {
+			t.Fatal("GetBazelInstallationFromDir with empty dir succeeded, want error")
+		}
+	})
+
+	t.Run("relative subdirectory finds ancestor bazelversion above cwd", func(t *testing.T) {
+		root := t.TempDir()
+		parent := filepath.Join(root, "parent")
+		if err := os.MkdirAll(filepath.Join(parent, "sub"), 0700); err != nil {
+			t.Fatalf("Failed to create directories: %v", err)
+		}
+		ancestorBazel := writeFakeBazel(t, "ancestor")
+		if err := os.WriteFile(filepath.Join(root, ".bazelversion"), []byte(ancestorBazel), 0600); err != nil {
+			t.Fatalf("Failed to write .bazelversion: %v", err)
+		}
+		t.Chdir(parent)
+
+		values := map[string]string{
+			"BAZELISK_HOME":              t.TempDir(),
+			"USE_BAZEL_FALLBACK_VERSION": "silent:" + writeFakeBazel(t, "fallback"),
+		}
+		installation, err := GetBazelInstallationFromDir(CreateRepositories(nil, nil, nil, nil, false), config.Static(values), "sub")
+		if err != nil {
+			t.Fatalf("GetBazelInstallationFromDir failed unexpectedly: %v", err)
+		}
+		got, err := os.ReadFile(installation.Path)
+		if err != nil {
+			t.Fatalf("Failed to read %s: %v", installation.Path, err)
+		}
+		if string(got) != "ancestor" {
+			t.Fatalf("GetBazelInstallationFromDir returned the %q Bazel, want %q", got, "ancestor")
+		}
+	})
+
+	t.Run("relative sibling does not walk through cwd", func(t *testing.T) {
+		root := t.TempDir()
+		cwd := filepath.Join(root, "cwd")
+		other := filepath.Join(root, "other")
+		if err := os.MkdirAll(cwd, 0700); err != nil {
+			t.Fatalf("Failed to create cwd: %v", err)
+		}
+		if err := os.MkdirAll(other, 0700); err != nil {
+			t.Fatalf("Failed to create other: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cwd, ".bazelversion"), []byte(writeFakeBazel(t, "cwd")), 0600); err != nil {
+			t.Fatalf("Failed to write .bazelversion: %v", err)
+		}
+		t.Chdir(cwd)
+
+		values := map[string]string{
+			"BAZELISK_HOME":              t.TempDir(),
+			"USE_BAZEL_FALLBACK_VERSION": "silent:" + writeFakeBazel(t, "fallback"),
+		}
+		installation, err := GetBazelInstallationFromDir(CreateRepositories(nil, nil, nil, nil, false), config.Static(values), filepath.Join("..", "other"))
+		if err != nil {
+			t.Fatalf("GetBazelInstallationFromDir failed unexpectedly: %v", err)
+		}
+		got, err := os.ReadFile(installation.Path)
+		if err != nil {
+			t.Fatalf("Failed to read %s: %v", installation.Path, err)
+		}
+		if string(got) != "fallback" {
+			t.Fatalf("GetBazelInstallationFromDir returned the %q Bazel, want %q", got, "fallback")
+		}
+	})
 }
 
 func TestMakeBazelCmdFromDir(t *testing.T) {
-	// Wrappers without a .ps1 or .bat extension can't be run on Windows.
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping on Windows")
+	assertCmdDirAndPWD := func(t *testing.T, cmd *exec.Cmd, wantDir string) {
+		t.Helper()
+		if cmd.Dir != wantDir {
+			t.Fatalf("MakeBazelCmdFromDir returned cmd.Dir=%q, want %q", cmd.Dir, wantDir)
+		}
+		if runtime.GOOS == "windows" {
+			return
+		}
+		var pwdValues []string
+		for _, entry := range cmd.Env {
+			if value, ok := strings.CutPrefix(entry, "PWD="); ok {
+				pwdValues = append(pwdValues, value)
+			}
+		}
+		if len(pwdValues) != 1 || pwdValues[0] != wantDir {
+			t.Fatalf("MakeBazelCmdFromDir returned PWD=%v in cmd.Env, want [%q]", pwdValues, wantDir)
+		}
 	}
 
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "WORKSPACE"), nil, 0600); err != nil {
-		t.Fatalf("Failed to write WORKSPACE: %v", err)
+	writeWorkspaceWrapper := func(t *testing.T, workspaceDir string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(workspaceDir, "WORKSPACE"), nil, 0600); err != nil {
+			t.Fatalf("Failed to write WORKSPACE: %v", err)
+		}
+		wrapper := filepath.Join(workspaceDir, "tools", "bazel")
+		if err := os.MkdirAll(filepath.Dir(wrapper), 0700); err != nil {
+			t.Fatalf("Failed to create tools directory: %v", err)
+		}
+		if err := os.WriteFile(wrapper, nil, 0700); err != nil {
+			t.Fatalf("Failed to write wrapper: %v", err)
+		}
+		return wrapper
 	}
-	wrapper := filepath.Join(dir, "tools", "bazel")
-	if err := os.MkdirAll(filepath.Dir(wrapper), 0700); err != nil {
-		t.Fatalf("Failed to create tools directory: %v", err)
-	}
-	if err := os.WriteFile(wrapper, nil, 0700); err != nil {
-		t.Fatalf("Failed to write wrapper: %v", err)
-	}
-	t.Chdir(t.TempDir())
 
-	cmd, err := MakeBazelCmdFromDir("bazel_real", dir, []string{"version"}, nil, nil, config.Null())
-	if err != nil {
-		t.Fatalf("MakeBazelCmdFromDir failed unexpectedly: %v", err)
-	}
-	if cmd.Path != wrapper {
-		t.Fatalf("MakeBazelCmdFromDir returned a command running %q, want %q", cmd.Path, wrapper)
-	}
-	if !slices.Contains(cmd.Env, "BAZEL_REAL=bazel_real") {
-		t.Fatalf("MakeBazelCmdFromDir returned a command without BAZEL_REAL=bazel_real in its environment: %v", cmd.Env)
-	}
+	t.Run("delegates to wrapper in dir and sets cmd.Dir and PWD", func(t *testing.T) {
+		// Wrappers without a .ps1 or .bat extension can't be run on Windows.
+		if runtime.GOOS == "windows" {
+			t.Skip("Skipping on Windows")
+		}
+
+		dir := t.TempDir()
+		wrapper := writeWorkspaceWrapper(t, dir)
+		t.Chdir(t.TempDir())
+
+		cmd, err := MakeBazelCmdFromDir("bazel_real", dir, []string{"version"}, nil, nil, config.Null())
+		if err != nil {
+			t.Fatalf("MakeBazelCmdFromDir failed unexpectedly: %v", err)
+		}
+		if cmd.Path != wrapper {
+			t.Fatalf("MakeBazelCmdFromDir returned a command running %q, want %q", cmd.Path, wrapper)
+		}
+		if !slices.Contains(cmd.Env, "BAZEL_REAL=bazel_real") {
+			t.Fatalf("MakeBazelCmdFromDir returned a command without BAZEL_REAL=bazel_real in its environment: %v", cmd.Env)
+		}
+		assertCmdDirAndPWD(t, cmd, dir)
+	})
+
+	t.Run("outside workspace ignores wrapper in cwd", func(t *testing.T) {
+		cwd := t.TempDir()
+		writeWorkspaceWrapper(t, cwd)
+		t.Chdir(cwd)
+
+		dir := t.TempDir()
+		cmd, err := MakeBazelCmdFromDir("bazel_real", dir, []string{"version"}, nil, nil, config.Null())
+		if err != nil {
+			t.Fatalf("MakeBazelCmdFromDir failed unexpectedly: %v", err)
+		}
+		if cmd.Path != "bazel_real" {
+			t.Fatalf("MakeBazelCmdFromDir returned a command running %q, want %q", cmd.Path, "bazel_real")
+		}
+		if slices.Contains(cmd.Env, "BAZEL_REAL=bazel_real") {
+			t.Fatalf("MakeBazelCmdFromDir unexpectedly set BAZEL_REAL=bazel_real in cmd.Env")
+		}
+		assertCmdDirAndPWD(t, cmd, dir)
+	})
+
+	t.Run("empty dir returns error", func(t *testing.T) {
+		if _, err := MakeBazelCmdFromDir("bazel_real", "", []string{"version"}, nil, nil, config.Null()); err == nil {
+			t.Fatal("MakeBazelCmdFromDir with empty dir succeeded, want error")
+		}
+	})
+
+	t.Run("relative subdirectory finds wrapper in ancestor workspace above cwd", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Skipping on Windows")
+		}
+
+		root := t.TempDir()
+		wrapper := writeWorkspaceWrapper(t, root)
+		parent := filepath.Join(root, "parent")
+		sub := filepath.Join(parent, "sub")
+		if err := os.MkdirAll(sub, 0700); err != nil {
+			t.Fatalf("Failed to create sub: %v", err)
+		}
+		t.Chdir(parent)
+
+		cmd, err := MakeBazelCmdFromDir("bazel_real", "sub", []string{"version"}, nil, nil, config.Null())
+		if err != nil {
+			t.Fatalf("MakeBazelCmdFromDir failed unexpectedly: %v", err)
+		}
+		if cmd.Path != wrapper {
+			t.Fatalf("MakeBazelCmdFromDir returned a command running %q, want %q", cmd.Path, wrapper)
+		}
+		assertCmdDirAndPWD(t, cmd, sub)
+	})
+
+	t.Run("relative sibling does not walk through cwd", func(t *testing.T) {
+		root := t.TempDir()
+		cwd := filepath.Join(root, "cwd")
+		other := filepath.Join(root, "other")
+		if err := os.MkdirAll(cwd, 0700); err != nil {
+			t.Fatalf("Failed to create cwd: %v", err)
+		}
+		if err := os.MkdirAll(other, 0700); err != nil {
+			t.Fatalf("Failed to create other: %v", err)
+		}
+		writeWorkspaceWrapper(t, cwd)
+		t.Chdir(cwd)
+
+		cmd, err := MakeBazelCmdFromDir("bazel_real", filepath.Join("..", "other"), []string{"version"}, nil, nil, config.Null())
+		if err != nil {
+			t.Fatalf("MakeBazelCmdFromDir failed unexpectedly: %v", err)
+		}
+		if cmd.Path != "bazel_real" {
+			t.Fatalf("MakeBazelCmdFromDir returned a command running %q, want %q", cmd.Path, "bazel_real")
+		}
+		assertCmdDirAndPWD(t, cmd, other)
+	})
 }
 
 func writeFakeBazel(t *testing.T, content string) string {

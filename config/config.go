@@ -2,6 +2,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,21 +88,24 @@ func LocateUserConfigFile() (string, error) {
 // LocateWorkspaceConfigFile locates the nearest .bazeliskrc file in the working
 // directory or one of its parent directories.
 func LocateWorkspaceConfigFile() (string, error) {
-	return locateWorkspaceConfigFile(os.Getwd)
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return LocateWorkspaceConfigFileFromDir(workingDirectory)
 }
 
 // LocateWorkspaceConfigFileFromDir locates the nearest .bazeliskrc file in dir
 // or one of its parent directories.
 func LocateWorkspaceConfigFileFromDir(dir string) (string, error) {
-	return locateWorkspaceConfigFile(func() (string, error) { return dir, nil })
-}
-
-func locateWorkspaceConfigFile(getWorkingDirectory func() (string, error)) (string, error) {
-	workingDirectory, err := getWorkingDirectory()
+	if dir == "" {
+		return "", errors.New("directory must not be empty")
+	}
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
-	return ws.FindFile(workingDirectory, rcFileName), nil
+	return ws.FindFile(absDir, rcFileName), nil
 }
 
 // Layered returns a Config which gets config values from the first of a series of other Config values which sets the config.
