@@ -6,11 +6,14 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bazelbuild/bazelisk/config"
@@ -862,6 +865,45 @@ func TestPrependDirToPathListWithEqualsInPath(t *testing.T) {
 
 	if !found {
 		t.Error("PATH environment variable not found")
+	}
+}
+
+func TestDownloadBazelCacheDependsOnFormatURL(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprintf(w, "bazel from %s", strings.Split(r.URL.Path, "/")[1])
+	}))
+	defer server.Close()
+
+	home := t.TempDir()
+	repos := CreateRepositories(nil, nil, nil, nil, true)
+	download := func(mirror string) string {
+		cfg := config.Static(map[string]string{
+			FormatURLEnv: server.URL + "/" + mirror + "/bazel-%v-%o-%m%e",
+		})
+		path, err := downloadBazel("6.3.1", home, repos, cfg)
+		if err != nil {
+			t.Fatalf("downloadBazel failed: %v", err)
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("Failed to read downloaded Bazel: %v", err)
+		}
+		return string(content)
+	}
+
+	if got, want := download("first"), "bazel from first"; got != want {
+		t.Errorf("first download returned %q, want %q", got, want)
+	}
+	if got, want := download("second"), "bazel from second"; got != want {
+		t.Errorf("download after changing %s returned %q, want %q", FormatURLEnv, got, want)
+	}
+	if got, want := download("second"), "bazel from second"; got != want {
+		t.Errorf("cached download returned %q, want %q", got, want)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("server got %d requests, want 2", got)
 	}
 }
 
