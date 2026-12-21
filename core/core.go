@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -56,13 +57,36 @@ type ArgsFunc func(resolvedBazelVersion string) []string
 
 // MakeDefaultConfig returns a config based on env and .bazeliskrc files.
 func MakeDefaultConfig() config.Config {
+	workspaceConfigPath, err := config.LocateWorkspaceConfigFile()
+	if err != nil {
+		workspaceConfigPath = ""
+	}
+	c, err := makeDefaultConfig(workspaceConfigPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return c
+}
+
+// MakeDefaultConfigFromDir returns a config based on env and .bazeliskrc files,
+// looking for the workspace .bazeliskrc from wd instead of the working directory.
+// Unlike MakeDefaultConfig, it returns an error when wd is invalid or when a
+// .bazeliskrc file cannot be read, rather than ignoring the error or exiting.
+func MakeDefaultConfigFromDir(wd string) (config.Config, error) {
+	workspaceConfigPath, err := config.LocateWorkspaceConfigFileFromDir(wd)
+	if err != nil {
+		return nil, err
+	}
+	return makeDefaultConfig(workspaceConfigPath)
+}
+
+func makeDefaultConfig(workspaceConfigPath string) (config.Config, error) {
 	configs := []config.Config{config.FromEnv()}
 
-	workspaceConfigPath, err := config.LocateWorkspaceConfigFile()
-	if err == nil {
+	if workspaceConfigPath != "" {
 		c, err := config.FromFile(workspaceConfigPath)
 		if err != nil {
-			log.Fatal(err)
+			return nil, err
 		}
 		configs = append(configs, c)
 	}
@@ -71,11 +95,11 @@ func MakeDefaultConfig() config.Config {
 	if err == nil {
 		c, err := config.FromFile(userConfigPath)
 		if err != nil {
-			log.Fatal(err)
+			return nil, err
 		}
 		configs = append(configs, c)
 	}
-	return config.Layered(configs...)
+	return config.Layered(configs...), nil
 }
 
 // RunBazelisk runs the main Bazelisk logic for the given arguments and Bazel repositories.
@@ -291,6 +315,27 @@ type BazelInstallation struct {
 
 // GetBazelInstallation provides a mechanism to find the `bazel` binary to execute, as well as its version
 func GetBazelInstallation(repos *Repositories, config config.Config) (*BazelInstallation, error) {
+	return getBazelInstallation(repos, config, os.Getwd)
+}
+
+// GetBazelInstallationFromDir is like GetBazelInstallation, but resolves the
+// Bazel version from wd instead of the working directory.
+func GetBazelInstallationFromDir(repos *Repositories, config config.Config, wd string) (*BazelInstallation, error) {
+	resolvedWd, err := resolveDir(wd)
+	if err != nil {
+		return nil, err
+	}
+	return getBazelInstallation(repos, config, func() (string, error) { return resolvedWd, nil })
+}
+
+func resolveDir(dir string) (string, error) {
+	if dir == "" {
+		return "", errors.New("directory must not be empty")
+	}
+	return filepath.Abs(dir)
+}
+
+func getBazelInstallation(repos *Repositories, config config.Config, getWorkingDirectory func() (string, error)) (*BazelInstallation, error) {
 	bazeliskHome, err := getBazeliskHome(config)
 	if err != nil {
 		return nil, fmt.Errorf("could not determine Bazelisk home directory: %v", err)
@@ -301,7 +346,7 @@ func GetBazelInstallation(repos *Repositories, config config.Config) (*BazelInst
 		return nil, fmt.Errorf("could not create directory %s: %v", bazeliskHome, err)
 	}
 
-	bazelVersionString, err := GetBazelVersion(config)
+	bazelVersionString, err := getBazelVersion(config, getWorkingDirectory)
 	if err != nil {
 		return nil, fmt.Errorf("could not get Bazel version: %v", err)
 	}
@@ -388,6 +433,10 @@ func getUserAgent(config config.Config) string {
 
 // GetBazelVersion returns the Bazel version that should be used.
 func GetBazelVersion(config config.Config) (string, error) {
+	return getBazelVersion(config, os.Getwd)
+}
+
+func getBazelVersion(config config.Config, getWorkingDirectory func() (string, error)) (string, error) {
 	// Check in this order:
 	// - env var "USE_BAZEL_VERSION" is set to a specific version.
 	// - .bazeliskrc exists in the working directory or a parent -> read contents, in contents:
@@ -408,7 +457,7 @@ func GetBazelVersion(config config.Config) (string, error) {
 		return bazelVersion, nil
 	}
 
-	workingDirectory, err := os.Getwd()
+	workingDirectory, err := getWorkingDirectory()
 	if err != nil {
 		return "", fmt.Errorf("could not get working directory: %v", err)
 	}
@@ -701,6 +750,9 @@ func maybeDelegateToWrapperFromDir(bazel string, wd string, config config.Config
 	}
 
 	root := ws.FindWorkspaceRoot(wd)
+	if root == "" {
+		return bazel
+	}
 
 	ext := platforms.DetermineExecutableFilenameSuffix()
 
@@ -779,9 +831,40 @@ func prependDirToPathList(cmd *exec.Cmd, dir string) {
 	}
 }
 
-func makeBazelCmd(bazel string, args []string, stdout, stderr io.Writer, config config.Config) (*exec.Cmd, error) {
-	execPath := maybeDelegateToWrapper(bazel, config)
+func setEnvVar(cmd *exec.Cmd, key string, value string) {
+	prefix := key + "="
+	cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
+		return strings.HasPrefix(entry, prefix)
+	})
+	cmd.Env = append(cmd.Env, prefix+value)
+}
 
+func makeBazelCmd(bazel string, args []string, stdout, stderr io.Writer, config config.Config) (*exec.Cmd, error) {
+	return makeBazelCmdWithExecPath(bazel, maybeDelegateToWrapper(bazel, config), args, stdout, stderr, config)
+}
+
+// MakeBazelCmdFromDir returns the command Bazelisk would run for the given Bazel
+// binary in wd, looking for a tools/bazel wrapper in the workspace containing wd
+// instead of the working directory. The returned command's Dir is set to the
+// resolved wd (with PWD set in Env on non-Windows). Stdin is set to os.Stdin,
+// and nil stdout or stderr default to os.Stdout or os.Stderr, unlike exec.Command.
+func MakeBazelCmdFromDir(bazel string, wd string, args []string, stdout, stderr io.Writer, config config.Config) (*exec.Cmd, error) {
+	resolvedWd, err := resolveDir(wd)
+	if err != nil {
+		return nil, err
+	}
+	cmd, err := makeBazelCmdWithExecPath(bazel, maybeDelegateToWrapperFromDir(bazel, resolvedWd, config), args, stdout, stderr, config)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Dir = resolvedWd
+	if runtime.GOOS != "windows" {
+		setEnvVar(cmd, "PWD", resolvedWd)
+	}
+	return cmd, nil
+}
+
+func makeBazelCmdWithExecPath(bazel string, execPath string, args []string, stdout, stderr io.Writer, config config.Config) (*exec.Cmd, error) {
 	var cmd *exec.Cmd
 	if execPath == bazel || runtime.GOOS != "windows" {
 		cmd = exec.Command(execPath, args...)
