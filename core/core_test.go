@@ -1178,7 +1178,7 @@ func TestMakeBazelCmdFromDir(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(workspaceDir, "WORKSPACE"), nil, 0600); err != nil {
 			t.Fatalf("Failed to write WORKSPACE: %v", err)
 		}
-		wrapper := filepath.Join(workspaceDir, "tools", "bazel")
+		wrapper := filepath.Join(workspaceDir, "tools", "bazel"+platforms.DetermineExecutableFilenameSuffix())
 		if err := os.MkdirAll(filepath.Dir(wrapper), 0700); err != nil {
 			t.Fatalf("Failed to create tools directory: %v", err)
 		}
@@ -1189,11 +1189,6 @@ func TestMakeBazelCmdFromDir(t *testing.T) {
 	}
 
 	t.Run("delegates to wrapper in dir and sets cmd.Dir and PWD", func(t *testing.T) {
-		// Wrappers without a .ps1 or .bat extension can't be run on Windows.
-		if runtime.GOOS == "windows" {
-			t.Skip("Skipping on Windows")
-		}
-
 		dir := t.TempDir()
 		wrapper := writeWorkspaceWrapper(t, dir)
 		t.Chdir(t.TempDir())
@@ -1237,10 +1232,6 @@ func TestMakeBazelCmdFromDir(t *testing.T) {
 	})
 
 	t.Run("relative subdirectory finds wrapper in ancestor workspace above cwd", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Skipping on Windows")
-		}
-
 		root := t.TempDir()
 		wrapper := writeWorkspaceWrapper(t, root)
 		parent := filepath.Join(root, "parent")
