@@ -866,7 +866,7 @@ func MakeBazelCmdFromDir(bazel string, wd string, args []string, stdout, stderr 
 
 func makeBazelCmdWithExecPath(bazel string, execPath string, args []string, stdout, stderr io.Writer, config config.Config) (*exec.Cmd, error) {
 	var cmd *exec.Cmd
-	if execPath == bazel || runtime.GOOS != "windows" {
+	if execPath == bazel || runtime.GOOS != "windows" || strings.HasSuffix(execPath, ".exe") {
 		cmd = exec.Command(execPath, args...)
 	} else {
 		if strings.HasSuffix(execPath, ".ps1") {
