@@ -24,6 +24,8 @@ import (
 )
 
 func main() {
+	log.SetPrefix("bazelisk: ")
+
 	gcs := &repositories.GCSRepo{}
 	config := core.MakeDefaultConfig()
 	gitHub := repositories.CreateGitHubRepo(config.Get("BAZELISK_GITHUB_TOKEN"))
