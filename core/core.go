@@ -346,7 +346,7 @@ func getBazelInstallation(repos *Repositories, config config.Config, getWorkingD
 		return nil, fmt.Errorf("could not create directory %s: %v", bazeliskHome, err)
 	}
 
-	bazelVersionString, err := getBazelVersion(config, getWorkingDirectory)
+	bazelVersionString, versionSource, err := getBazelVersion(config, getWorkingDirectory)
 	if err != nil {
 		return nil, fmt.Errorf("could not get Bazel version: %v", err)
 	}
@@ -364,7 +364,7 @@ func getBazelInstallation(repos *Repositories, config config.Config, getWorkingD
 		resolvedVersion = bazelVersionString
 		bazelPath, err = downloadBazel(bazelVersionString, bazeliskHome, repos, config)
 		if err != nil {
-			return nil, fmt.Errorf("could not download Bazel: %v", err)
+			return nil, fmt.Errorf("could not download Bazel (version from %s): %v", versionSource, err)
 		}
 	} else {
 		// If the Bazel version is an absolute path to a Bazel binary in the filesystem, we can
@@ -433,10 +433,12 @@ func getUserAgent(config config.Config) string {
 
 // GetBazelVersion returns the Bazel version that should be used.
 func GetBazelVersion(config config.Config) (string, error) {
-	return getBazelVersion(config, os.Getwd)
+	bazelVersion, _, err := getBazelVersion(config, os.Getwd)
+	return bazelVersion, err
 }
 
-func getBazelVersion(config config.Config, getWorkingDirectory func() (string, error)) (string, error) {
+// getBazelVersion also returns where the version was specified, for use in error messages.
+func getBazelVersion(config config.Config, getWorkingDirectory func() (string, error)) (version, source string, err error) {
 	// Check in this order:
 	// - env var "USE_BAZEL_VERSION" is set to a specific version.
 	// - .bazeliskrc exists in the working directory or a parent -> read contents, in contents:
@@ -454,19 +456,19 @@ func getBazelVersion(config config.Config, getWorkingDirectory func() (string, e
 	// - fallback version format "silent:latest"
 	bazelVersion := config.Get("USE_BAZEL_VERSION")
 	if len(bazelVersion) != 0 {
-		return bazelVersion, nil
+		return bazelVersion, "USE_BAZEL_VERSION", nil
 	}
 
 	workingDirectory, err := getWorkingDirectory()
 	if err != nil {
-		return "", fmt.Errorf("could not get working directory: %v", err)
+		return "", "", fmt.Errorf("could not get working directory: %v", err)
 	}
 
 	bazelVersionPath := ws.FindFile(workingDirectory, ".bazelversion")
 	if len(bazelVersionPath) != 0 {
 		f, err := os.Open(bazelVersionPath)
 		if err != nil {
-			return "", fmt.Errorf("could not read %s: %v", bazelVersionPath, err)
+			return "", "", fmt.Errorf("could not read %s: %v", bazelVersionPath, err)
 		}
 		defer f.Close()
 
@@ -474,11 +476,11 @@ func getBazelVersion(config config.Config, getWorkingDirectory func() (string, e
 		scanner.Scan()
 		bazelVersion := scanner.Text()
 		if err := scanner.Err(); err != nil {
-			return "", fmt.Errorf("could not read version from file %s: %v", bazelVersionPath, err)
+			return "", "", fmt.Errorf("could not read version from file %s: %v", bazelVersionPath, err)
 		}
 
 		if len(bazelVersion) != 0 {
-			return bazelVersion, nil
+			return bazelVersion, bazelVersionPath, nil
 		}
 	}
 
@@ -491,16 +493,16 @@ func getBazelVersion(config config.Config, getWorkingDirectory func() (string, e
 		fallbackVersion = "latest"
 	}
 	if fallbackVersionMode == "error" {
-		return "", fmt.Errorf("not allowed to use fallback version %q", fallbackVersion)
+		return "", "", fmt.Errorf("not allowed to use fallback version %q", fallbackVersion)
 	}
 	if fallbackVersionMode == "warn" {
 		log.Printf("Warning: used fallback version %q\n", fallbackVersion)
-		return fallbackVersion, nil
+		return fallbackVersion, "fallback setting", nil
 	}
 	if fallbackVersionMode == "silent" {
-		return fallbackVersion, nil
+		return fallbackVersion, "fallback setting", nil
 	}
-	return "", fmt.Errorf("invalid fallback version format %q (effectively %q)", fallbackVersionFormat, fmt.Sprintf("%s:%s", fallbackVersionMode, fallbackVersion))
+	return "", "", fmt.Errorf("invalid fallback version format %q (effectively %q)", fallbackVersionFormat, fmt.Sprintf("%s:%s", fallbackVersionMode, fallbackVersion))
 }
 
 func parseBazelForkAndVersion(bazelForkAndVersion string) (string, string, error) {

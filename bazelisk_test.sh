@@ -463,6 +463,20 @@ function test_bazel_verify_sha256() {
       (echo "FAIL: Expected to find 'Build label' in the output of 'bazelisk version'"; exit 1)
 }
 
+function test_invalid_version_error_go() {
+  setup
+
+  echo "invalid" > .bazelversion
+
+  if BAZELISK_HOME="$BAZELISK_HOME" \
+      bazelisk version 2>&1 | tee log; then
+    echo "FAIL: Command should have errored out"; exit 1
+  fi
+
+  grep "^bazelisk: .*\.bazelversion.*could not resolve the version 'invalid'" log || \
+      (echo "FAIL: Expected the error to name bazelisk and .bazelversion"; exit 1)
+}
+
 function test_bazel_download_path_py() {
   setup
 
@@ -583,6 +597,10 @@ if [[ $BAZELISK_VERSION == "GO" ]]; then
 
   echo '# test_bazel_verify_sha256'
   test_bazel_verify_sha256
+  echo
+
+  echo '# test_invalid_version_error_go'
+  test_invalid_version_error_go
   echo
 
   echo "# test_bazel_prepend_binary_directory_to_path_go"

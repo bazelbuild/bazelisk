@@ -61,6 +61,38 @@ func TestGetBazelVersionFromFileInParentDirectory(t *testing.T) {
 	}
 }
 
+func TestGetBazelInstallationErrorNamesVersionSource(t *testing.T) {
+	const invalidVersion = "# not a version"
+	workspaceWithVersion := t.TempDir()
+	bazelVersionPath := filepath.Join(workspaceWithVersion, ".bazelversion")
+	if err := os.WriteFile(bazelVersionPath, []byte(invalidVersion), 0600); err != nil {
+		t.Fatalf("Failed to write .bazelversion: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		dir    string
+		values map[string]string
+		want   string
+	}{
+		{"bazelversion file", workspaceWithVersion, map[string]string{}, bazelVersionPath},
+		{"USE_BAZEL_VERSION", workspaceWithVersion, map[string]string{"USE_BAZEL_VERSION": invalidVersion}, "USE_BAZEL_VERSION"},
+		{"fallback version", t.TempDir(), map[string]string{"USE_BAZEL_FALLBACK_VERSION": invalidVersion}, "fallback setting"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.values["BAZELISK_HOME"] = t.TempDir()
+			_, err := GetBazelInstallationFromDir(CreateRepositories(nil, nil, nil, nil, false), config.Static(tt.values), tt.dir)
+			if err == nil {
+				t.Fatal("GetBazelInstallationFromDir succeeded, want error")
+			}
+			if want := "(version from " + tt.want + ")"; !strings.Contains(err.Error(), want) {
+				t.Errorf("got error %q, want it to contain %q", err, want)
+			}
+		})
+	}
+}
+
 func TestMaybeDelegateToNoWrapper(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "TestMaybeDelegateToNoWrapper")
 	if err != nil {
