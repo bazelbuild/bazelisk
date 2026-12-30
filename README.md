@@ -14,7 +14,10 @@ On macOS: `brew install bazelisk`.
 
 On Windows: `winget install Bazel.Bazelisk`, `choco install bazelisk`, or `scoop install bazelisk`.
 
-Each adds bazelisk to the `PATH` as both `bazelisk` and `bazel`.
+Homebrew and Chocolatey add bazelisk to the `PATH` as both `bazelisk` and `bazel`.
+WinGet and Scoop only add `bazelisk`. To also run it as `bazel`, copy or link
+`bazelisk.exe` to `bazel.exe` in a folder on your `PATH`, for example with
+`New-Item -ItemType HardLink -Path <folder>\bazel.exe -Target <path to>\bazelisk.exe` in PowerShell.
 
 On Linux: You can download Bazelisk binary on our [Releases](https://github.com/bazelbuild/bazelisk/releases) page and add it to your `PATH` manually, which also works on macOS and Windows.
 
