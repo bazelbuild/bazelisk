@@ -1,14 +1,23 @@
 package httputil
 
 import (
+	"compress/flate"
+	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	homedir "github.com/mitchellh/go-homedir"
@@ -368,5 +377,195 @@ func TestNoRetryOnPermanentError(t *testing.T) {
 
 	if clock.TimesSlept() > 0 {
 		t.Fatalf("Expected no retries for permanent error, but got %d", clock.TimesSlept())
+	}
+}
+
+func setUpDownload(t *testing.T) (*FakeTransport, *fakeClock) {
+	oldTransport, oldClock := DefaultTransport, RetryClock
+	oldRetries, oldDuration := MaxRetries, MaxRequestDuration
+	t.Cleanup(func() {
+		DefaultTransport, RetryClock = oldTransport, oldClock
+		MaxRetries, MaxRequestDuration = oldRetries, oldDuration
+	})
+	MaxRetries, MaxRequestDuration = 2, 30*time.Second
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	homedir.Reset()
+	t.Cleanup(homedir.Reset)
+	return setUp()
+}
+
+// Return bytes and an error together so a failed write can take precedence.
+type interruptedBody struct {
+	clock            *fakeClock
+	closedBeforeWait bool
+	readErr          error
+}
+
+func (b *interruptedBody) Read(p []byte) (int, error) {
+	b.clock.now = b.clock.now.Add(35 * time.Second)
+	return copy(p, "partial"), b.readErr
+}
+
+func (b *interruptedBody) Close() error {
+	b.closedBeforeWait = b.clock.TimesSlept() == 0
+	return nil
+}
+
+func TestDownloadBinaryRetriesSlowInterruptedBody(t *testing.T) {
+	const url = "https://example.com/bazel"
+	for _, readErr := range []error{io.ErrUnexpectedEOF, syscall.ECONNRESET, os.ErrDeadlineExceeded} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			transport, clock := setUpDownload(t)
+			body := &interruptedBody{clock: clock, readErr: readErr}
+			transport.responseCollection(url).Add(&http.Response{StatusCode: 200, Body: body}, nil)
+			// The next response is shorter to expose a missing Truncate or Seek.
+			transport.AddResponse(url, 200, "done", nil)
+			path, err := DownloadBinary(url, t.TempDir(), "bazel", config.Null(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "done" {
+				t.Fatalf("got %q, %v, want only the retried body", data, err)
+			}
+			if !body.closedBeforeWait || clock.TimesSlept() != 1 || len(transport.RequestedURLs) != 2 {
+				t.Fatalf("expected close before one retry, got closed=%t waits=%v requests=%v", body.closedBeforeWait, clock.SleepPeriods, transport.RequestedURLs)
+			}
+		})
+	}
+}
+
+func TestDownloadBinarySharesRetryBudget(t *testing.T) {
+	const url = "https://example.com/bazel"
+	for _, tc := range []struct {
+		name    string
+		retries int
+		budget  time.Duration
+		want    string
+	}{
+		{"count", 2, time.Minute, "after 2 retries"},
+		{"deadline", 3, 7 * time.Second, "within 7s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport, clock := setUpDownload(t)
+			MaxRetries, MaxRequestDuration = tc.retries, tc.budget
+			interrupt := func() {
+				body := io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))
+				transport.responseCollection(url).Add(&http.Response{StatusCode: 200, Body: body}, nil)
+			}
+			// 1s + jitter, Retry-After: 3, then a 4s backoff would exceed 7s.
+			interrupt()
+			transport.AddResponse(url, 503, "", map[string]string{"Retry-After": "3"})
+			interrupt()
+			dir := t.TempDir()
+			_, err := DownloadBinary(url, dir, "bazel", config.Null(), false)
+			if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), tc.want) || strings.Count(err.Error(), url) != 1 {
+				t.Fatalf("expected %q and unexpected EOF, got %v", tc.want, err)
+			}
+			if len(transport.RequestedURLs) != 3 || clock.TimesSlept() != 2 || clock.SleepPeriods[1] != 3*time.Second {
+				t.Fatalf("expected two waits ending with 3s, got %v and %v", transport.RequestedURLs, clock.SleepPeriods)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Errorf("expected empty directory, got %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestDownloadBinaryPermanentErrors(t *testing.T) {
+	const url = "https://example.com/bazel"
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   error
+	}{
+		{"not found", 404, NotFound},
+		{"forbidden", 403, nil},
+		{"canceled", 200, fmt.Errorf("read: %w", context.Canceled)},
+		{"expired", 200, context.DeadlineExceeded},
+		{"gzip header", 200, gzip.ErrHeader},
+		{"gzip checksum", 200, gzip.ErrChecksum},
+		{"deflate", 200, fmt.Errorf("read: %w", flate.CorruptInputError(1))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport, clock := setUpDownload(t)
+			resp := createResponse(tc.status, "", nil)
+			if tc.status == 200 {
+				resp.Body = io.NopCloser(iotest.ErrReader(tc.want))
+			}
+			transport.responseCollection(url).Add(resp, nil)
+			_, err := DownloadBinary(url, t.TempDir(), "bazel", config.Null(), false)
+			if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("got %v, want failure %v", err, tc.want)
+			}
+			if tc.status == 403 && !strings.Contains(err.Error(), "403") {
+				t.Errorf("expected HTTP 403, got %v", err)
+			}
+			if tc.status == 200 && strings.Count(err.Error(), url) != 1 {
+				t.Errorf("expected URL once in %v", err)
+			}
+			if len(transport.RequestedURLs) != 1 || clock.TimesSlept() != 0 {
+				t.Fatalf("unexpected retry: %v, %v", transport.RequestedURLs, clock.SleepPeriods)
+			}
+		})
+	}
+}
+
+func TestDownloadToFileDoesNotRetryWriteError(t *testing.T) {
+	for _, readErr := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			transport, clock := setUpDownload(t)
+			const url = "https://example.com/bazel"
+			body := &interruptedBody{clock: clock, readErr: readErr}
+			transport.responseCollection(url).Add(&http.Response{StatusCode: 200, Body: body}, nil)
+			file, err := os.CreateTemp(t.TempDir(), "download")
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.Close()
+			err = downloadToFile(url, "", file, config.Null())
+			if !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "could not copy") || strings.Contains(err.Error(), "HTTP GET ") {
+				t.Fatalf("expected write error without file reset, got %v", err)
+			}
+			if !body.closedBeforeWait || len(transport.RequestedURLs) != 1 || clock.TimesSlept() != 0 {
+				t.Fatalf("expected close without retry, got closed=%t requests=%v waits=%v", body.closedBeforeWait, transport.RequestedURLs, clock.SleepPeriods)
+			}
+		})
+	}
+}
+
+func TestDownloadBinaryRetriesRealHTTP2StreamReset(t *testing.T) {
+	_, clock := setUpDownload(t)
+	var attempts atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("expected HTTP/2 request, got HTTP/%d", r.ProtoMajor)
+		}
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Length", "10")
+			_, _ = io.WriteString(w, "partial")
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Errorf("flush: %v", err)
+			}
+			panic(http.ErrAbortHandler)
+		}
+		_, _ = io.WriteString(w, "done")
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	DefaultTransport = srv.Client().Transport
+
+	path, err := DownloadBinary(srv.URL+"/bazel", t.TempDir(), "bazel", config.Null(), false)
+	if err != nil {
+		t.Fatalf("DownloadBinary failed after HTTP/2 stream reset: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "done" {
+		t.Fatalf("got %q, %v, want \"done\"", data, err)
+	}
+	if attempts.Load() != 2 || clock.TimesSlept() != 1 {
+		t.Fatalf("got %d attempts and %d sleeps, want 2 attempts and 1 sleep", attempts.Load(), clock.TimesSlept())
 	}
 }

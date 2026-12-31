@@ -3,6 +3,9 @@ package httputil
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"context"
 	_ "embed"
 	b64 "encoding/base64"
 	"errors"
@@ -37,7 +40,8 @@ var (
 	RetryClock = Clock(&realClock{})
 	// MaxRetries specifies how often non-fatally failing HTTP requests should be retried.
 	MaxRetries = 4
-	// MaxRequestDuration defines the maximum amount of time that a request and its retries may take in total
+	// MaxRequestDuration limits when another attempt may start. It includes
+	// request setup and backoff, but excludes time spent copying a binary.
 	MaxRequestDuration = time.Second * 30
 	retryHeaders       = []string{"Retry-After", "X-RateLimit-Reset", "Rate-Limit-Reset"}
 	NotFound           = errors.New("not found")
@@ -85,6 +89,12 @@ func ReadRemoteFile(url string, auth string) ([]byte, http.Header, error) {
 }
 
 func get(url, auth string) (*http.Response, error) {
+	return getWithBody(url, auth, nil)
+}
+
+// getWithBody lets a binary download retry an interrupted 200 response within
+// the same budget as request errors and retryable HTTP status codes.
+func getWithBody(url, auth string, copyBody func(*http.Response) (retry bool, err error)) (*http.Response, error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("could not create request: %v", err)
@@ -96,23 +106,32 @@ func get(url, auth string) (*http.Response, error) {
 	}
 	client := &http.Client{Transport: DefaultTransport}
 	deadline := RetryClock.Now().Add(MaxRequestDuration)
-	var lastFailure string
+	var lastFailure error
 	for attempt := 0; attempt <= MaxRetries; attempt++ {
 		res, err := client.Do(req)
-		if !shouldRetry(res, err) {
-			return res, err
+		retry := shouldRetry(res, err)
+		if err == nil && res.StatusCode == http.StatusOK && copyBody != nil {
+			copyStart := RetryClock.Now()
+			retry, err = copyBody(res)
+			// A slow transfer shouldn't consume the remaining retry budget.
+			deadline = deadline.Add(RetryClock.Now().Sub(copyStart))
+		}
+		if err == nil && !retry {
+			return res, nil
 		}
 
 		if res != nil {
-			// Need to retry, close the response body immediately to release resources.
+			// Release the response before waiting or returning a copy error.
 			// See https://github.com/googleapis/google-cloud-go/issues/7440#issuecomment-1491008639
 			res.Body.Close()
 		}
 
+		if !retry {
+			return nil, err
+		}
+		lastFailure = err
 		if err == nil {
-			lastFailure = fmt.Sprintf("HTTP %d", res.StatusCode)
-		} else {
-			lastFailure = err.Error()
+			lastFailure = fmt.Errorf("HTTP %d", res.StatusCode)
 		}
 		waitFor, err := getWaitPeriod(res, err, attempt)
 		if err != nil {
@@ -121,13 +140,13 @@ func get(url, auth string) (*http.Response, error) {
 
 		nextTryAt := RetryClock.Now().Add(waitFor)
 		if nextTryAt.After(deadline) {
-			return nil, fmt.Errorf("unable to complete %d requests to %s within %v. Most recent failure: %s", attempt+1, url, MaxRequestDuration, lastFailure)
+			return nil, fmt.Errorf("unable to complete %d requests to %s within %v. Most recent failure: %w", attempt+1, url, MaxRequestDuration, lastFailure)
 		}
 		if attempt < MaxRetries {
 			RetryClock.Sleep(waitFor)
 		}
 	}
-	return nil, fmt.Errorf("unable to complete request to %s after %d retries. Most recent failure: %s", url, MaxRetries, lastFailure)
+	return nil, fmt.Errorf("unable to complete request to %s after %d retries. Most recent failure: %w", url, MaxRetries, lastFailure)
 }
 
 func shouldRetry(res *http.Response, err error) bool {
@@ -231,25 +250,9 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config, v
 			return "", err
 		}
 
-		resp, err := get(originURL, auth)
+		err = downloadToFile(originURL, auth, tmpfile, config)
 		if err != nil {
-			return "", fmt.Errorf("HTTP GET %s failed: %w", originURL, err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode == 404 {
-			return "", NotFound
-		} else if resp.StatusCode != 200 {
-			return "", fmt.Errorf("HTTP GET %s failed with error %v", originURL, resp.StatusCode)
-		}
-
-		_, err = io.Copy(
-			// Add a progress bar during download.
-			progress.Writer(tmpfile, "Downloading", resp.ContentLength, config),
-			resp.Body)
-		progress.Finish(config)
-		if err != nil {
-			return "", fmt.Errorf("could not copy from %s to %s: %v", originURL, tmpfile.Name(), err)
+			return "", err
 		}
 
 		err = os.Chmod(tmpfile.Name(), 0755)
@@ -299,6 +302,72 @@ func DownloadBinary(originURL, destDir, destFile string, config config.Config, v
 	}
 
 	return destinationPath, nil
+}
+
+// readErrTracker records non-EOF errors returned by an underlying reader so
+// downloadToFile can distinguish network read failures from local file write
+// errors returned by io.Copy.
+type readErrTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (t *readErrTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && err != io.EOF {
+		t.err = err
+	}
+	return n, err
+}
+
+// A body read can also fail because the request was canceled or net/http
+// couldn't decode a gzip response. Neither calls for another full download.
+func (t *readErrTracker) shouldRetry(err error) bool {
+	if t.err == nil || !errors.Is(err, t.err) {
+		return false // io.Copy reported a write error.
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum) {
+		return false
+	}
+	_, corrupt := errors.AsType[flate.CorruptInputError](err)
+	return !corrupt
+}
+
+func downloadToFile(url, auth string, file *os.File, config config.Config) error {
+	resp, err := getWithBody(url, auth, func(resp *http.Response) (bool, error) {
+		tracker := &readErrTracker{r: resp.Body}
+		dst := progress.Writer(file, "Downloading", resp.ContentLength, config)
+		_, err := io.Copy(dst, tracker)
+		progress.Finish(config)
+		if err == nil {
+			return false, nil
+		}
+
+		if !tracker.shouldRetry(err) {
+			return false, fmt.Errorf("could not copy from %s to %s: %w", url, file.Name(), err)
+		}
+
+		// Start the next GET with an empty file even if its response is shorter.
+		if resetErr := file.Truncate(0); resetErr != nil {
+			return false, fmt.Errorf("could not reset temporary file %s: %w", file.Name(), resetErr)
+		}
+		if _, resetErr := file.Seek(0, io.SeekStart); resetErr != nil {
+			return false, fmt.Errorf("could not reset temporary file %s: %w", file.Name(), resetErr)
+		}
+		return true, err
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return NotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP GET %s failed with error %v", url, resp.StatusCode)
+	}
+	return nil
 }
 
 // ContentMerger is a function that merges multiple HTTP payloads into a single message.
